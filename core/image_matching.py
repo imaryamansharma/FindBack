@@ -1,12 +1,10 @@
 from functools import lru_cache
 
-import numpy as np
-import tensorflow as tf
-from sklearn.metrics.pairwise import cosine_similarity
-
 
 @lru_cache(maxsize=1)
 def get_mobilenet_model():
+    import tensorflow as tf
+
     return tf.keras.applications.MobileNetV2(
         weights="imagenet",
         include_top=False,
@@ -16,6 +14,9 @@ def get_mobilenet_model():
 
 @lru_cache(maxsize=256)
 def get_image_embedding(image_path):
+    import numpy as np
+    import tensorflow as tf
+
     image = tf.keras.utils.load_img(
         image_path,
         target_size=(224, 224),
@@ -31,6 +32,8 @@ def get_image_embedding(image_path):
 def compare_images(first_image, second_image):
     if not first_image or not second_image:
         return 0.0
+
+    from sklearn.metrics.pairwise import cosine_similarity
 
     try:
         first_vector = get_image_embedding(first_image.path)
