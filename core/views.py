@@ -1,6 +1,7 @@
 
 import json
 import logging
+import time
 
 from django.conf import settings
 from django.contrib.auth import login, logout
@@ -14,6 +15,7 @@ from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_protect
 
 from google import genai
+from google.genai import errors as genai_errors
 
 from .forms import (
     ClaimForm,
@@ -915,6 +917,60 @@ def chat_room(request, conversation_id):
 # FINDBACK GEMINI AI CHATBOT
 # =====================================
 
+RETRYABLE_GEMINI_STATUS_CODES = {429, 503}
+DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+def _call_gemini_with_retry(client, model_name, prompt, max_retries=2, base_delay=0.5):
+    """Call Gemini generate_content with bounded exponential backoff on 429/503."""
+    for attempt in range(max_retries + 1):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+        except genai_errors.APIError as exc:
+            status_code = getattr(exc, "code", None)
+            if status_code not in RETRYABLE_GEMINI_STATUS_CODES or attempt == max_retries:
+                raise
+            delay = base_delay * (2 ** attempt)
+            logger.warning(
+                "Gemini temporary error (status=%s) on model=%s; retrying in %.1fs (attempt %d/%d).",
+                status_code,
+                model_name,
+                delay,
+                attempt + 1,
+                max_retries,
+            )
+            time.sleep(delay)
+
+
+def _generate_chatbot_response(client, primary_model, fallback_model, prompt):
+    """Generate a chatbot response, falling back once on transient 429/503 errors."""
+    try:
+        return _call_gemini_with_retry(client, primary_model, prompt)
+    except genai_errors.APIError as exc:
+        status_code = getattr(exc, "code", None)
+        if (
+            status_code in RETRYABLE_GEMINI_STATUS_CODES
+            and fallback_model
+            and fallback_model != primary_model
+        ):
+            logger.warning(
+                "Primary Gemini model=%s failed (status=%s); falling back to model=%s.",
+                primary_model,
+                status_code,
+                fallback_model,
+            )
+            return _call_gemini_with_retry(
+                client,
+                fallback_model,
+                prompt,
+                max_retries=0,
+            )
+        raise
+
+
 @login_required
 @require_POST
 @csrf_protect
@@ -1018,9 +1074,17 @@ Student message:
 {message}
 """
 
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt
+        fallback_model = getattr(
+            settings,
+            "GEMINI_FALLBACK_MODEL",
+            DEFAULT_FALLBACK_GEMINI_MODEL,
+        ).strip()
+
+        response = _generate_chatbot_response(
+            client=client,
+            primary_model=model_name,
+            fallback_model=fallback_model,
+            prompt=prompt,
         )
 
         reply = (response.text or "").strip()
@@ -1036,9 +1100,31 @@ Student message:
 
         return JsonResponse({"reply": reply})
 
-    except Exception:
+    except genai_errors.APIError as exc:
 
-        logger.exception("FINDBACK GEMINI CHATBOT ERROR")
+        status_code = getattr(exc, "code", None)
+        logger.error("FINDBACK GEMINI API ERROR (status=%s)", status_code)
+
+        if status_code == 429:
+            return JsonResponse(
+                {"error": "FindBack AI is currently receiving too many requests. Please try again in a moment."},
+                status=429
+            )
+
+        if status_code == 503:
+            return JsonResponse(
+                {"error": "FindBack AI is temporarily busy. Please try again in a moment."},
+                status=503
+            )
+
+        return JsonResponse(
+            {"error": "AI service failed. Please try again later."},
+            status=502
+        )
+
+    except Exception as exc:
+
+        logger.error("FINDBACK GEMINI CHATBOT ERROR (%s)", type(exc).__name__)
 
         return JsonResponse(
             {"error": "AI service failed. Please try again later."},
